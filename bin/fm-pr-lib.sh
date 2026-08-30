@@ -116,7 +116,7 @@ fm_task_id_creation_valid() {
 # GitHub's own host and never a GitLab instance, so a URL like
 # https://github.com/o/r/-/merge_requests/1 (a typo'd or spoofed GitHub URL)
 # would otherwise be armed as a GitLab watch that can never succeed.
-fm_pr_gitlab_host_valid() {
+fm_pr_forge_dns_host_valid() {
   local host=${1-} label
   local LC_ALL=C
   local -a labels
@@ -132,6 +132,19 @@ fm_pr_gitlab_host_valid() {
       -*|*-) return 1 ;;
     esac
   done
+}
+
+# GitLab and Azure DevOps both accept an instance host as identity under the
+# same DNS rule above, so each names it rather than restating it.
+fm_pr_gitlab_host_valid() {
+  fm_pr_forge_dns_host_valid "${1-}"
+}
+
+# Azure DevOps serves dev.azure.com, per-organization visualstudio.com hosts,
+# and self-hosted Azure DevOps Server, so its host is identity for the same
+# reason GitLab's is.
+fm_pr_azure_host_valid() {
+  fm_pr_forge_dns_host_valid "${1-}"
 }
 
 # A GitLab project path is group[/subgroup...]/project, so at least two
@@ -156,15 +169,87 @@ fm_pr_gitlab_path_valid() {
   done
 }
 
+# Azure DevOps project and repository names may contain characters that a URL
+# carries percent-encoded, most commonly the space in a project name. Refusing
+# "%" the way the GitLab segment rule does would make firstmate reject a
+# legitimate pull request URL for any project with a space in its name, so an
+# escape is accepted here, but only in its exact three-character form with
+# uppercase hexadecimal digits. Azure's own web UI emits that spelling, and the
+# stored URL must reconstruct byte for byte, so one pull request keeps one
+# canonical spelling rather than two that compare unequal.
+fm_pr_azure_segment_chars_valid() {
+  local rest=${1-}
+  local LC_ALL=C
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      %[0-9A-F][0-9A-F]*) rest=${rest#???} ;;
+      %*) return 1 ;;
+      [A-Za-z0-9._~-]*) rest=${rest#?} ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# Azure DevOps reserves "_git" as the route separator between the project and
+# the repository, and it always sits second to last. Depth is not fixed: a
+# dev.azure.com URL carries the organization as the first segment, a
+# visualstudio.com URL carries it in the host instead, a self-hosted Server URL
+# carries a collection in that same first position, and Azure omits the project
+# entirely when it shares the repository's name. Validating the reserved
+# segment's POSITION rather than the segment count is what accepts all of those
+# while still refusing a path that hides a second "_git" somewhere else.
+fm_pr_azure_path_valid() {
+  local path=${1-} segment last i
+  local LC_ALL=C
+  local -a segments
+  [ "${#path}" -ge 6 ] && [ "${#path}" -le 1024 ] || return 1
+  case "$path" in
+    /*|*/|*//*) return 1 ;;
+  esac
+  IFS=/ read -ra segments <<< "$path"
+  [ "${#segments[@]}" -ge 2 ] && [ "${#segments[@]}" -le 20 ] || return 1
+  last=$(( ${#segments[@]} - 1 ))
+  [ "${segments[last - 1]}" = _git ] || return 1
+  for ((i = 0; i <= last; i++)); do
+    segment=${segments[i]}
+    [ "${#segment}" -ge 1 ] && [ "${#segment}" -le 255 ] || return 1
+    case "$segment" in
+      .|..) return 1 ;;
+    esac
+    if [ "$i" -eq $((last - 1)) ]; then
+      continue
+    fi
+    [ "$segment" != _git ] || return 1
+    fm_pr_azure_segment_chars_valid "$segment" || return 1
+  done
+}
+
+# The organization URL is what "az repos pr show --org" addresses. It is derived
+# from the validated host and path rather than stored, because the poll sidecar
+# carries the same fixed five-field record for every provider. A
+# visualstudio.com host carries the organization in the host itself; every other
+# Azure form carries it as the first path segment, where a self-hosted Server
+# collection occupies the same position as a cloud organization.
+fm_pr_azure_org_url() {
+  local host=${1-} path=${2-}
+  local LC_ALL=C
+  case "$host" in
+    *.visualstudio.com) printf 'https://%s\n' "$host" ;;
+    *) printf 'https://%s/%s\n' "$host" "${path%%/*}" ;;
+  esac
+}
+
 # Parse a canonical PR or MR URL into the provider-tagged identity. Validation
 # is strict and per provider: the GitHub username and repository rules are
-# unchanged, and GitLab gets its own host and namespace rules rather than a
-# loosened GitHub rule.
+# unchanged, and GitLab and Azure DevOps each get their own host and path
+# rules rather than a loosened GitHub rule.
 #
 # FM_PR_OWNER and FM_PR_REPO are additionally set for github because
-# bin/fm-pr-merge.sh addresses GitHub by owner/repository. A gitlab URL leaves
-# them empty, and that path addresses the project by FM_PR_HOST and FM_PR_PATH
-# instead, so a merge request on any instance resolves without a hardcoded host.
+# bin/fm-pr-merge.sh addresses GitHub by owner/repository. A gitlab or azure
+# URL leaves them empty, and those paths address the project by FM_PR_HOST and
+# FM_PR_PATH instead, so a merge or pull request on any instance resolves
+# without a hardcoded host. An azure organization URL is derived from those two
+# by fm_pr_azure_org_url rather than stored as a sixth field.
 fm_pr_url_parse() {
   local raw=${1-} pattern host path
   local LC_ALL=C
@@ -188,6 +273,33 @@ fm_pr_url_parse() {
     FM_PR_OWNER=${BASH_REMATCH[1]}
     # shellcheck disable=SC2034
     FM_PR_REPO=${BASH_REMATCH[2]}
+    FM_PR_NUMBER=${BASH_REMATCH[3]}
+    return 0
+  fi
+  # Azure DevOps ends a pull request URL with "/pullrequest/<id>", which no
+  # GitLab merge request URL can match, so the two grammars cannot collide and
+  # the order of these branches is a structure choice rather than a correctness
+  # one. The path class contains "/" and "%", so this match is greedy to the
+  # last "/pullrequest/"; any earlier occurrence lands inside the captured path,
+  # where it is refused as a segment outside the reserved position.
+  pattern='^https://([a-z0-9.-]{1,253})/([A-Za-z0-9._~%/-]+)/pullrequest/([1-9][0-9]*)$'
+  if [[ "$raw" =~ $pattern ]]; then
+    host=${BASH_REMATCH[1]}
+    path=${BASH_REMATCH[2]}
+    fm_pr_azure_host_valid "$host" || return 1
+    fm_pr_azure_path_valid "$path" || return 1
+    # dev.azure.com and a self-hosted Server both address the repository through
+    # an organization or collection segment, so a path that opens with the
+    # reserved segment names no organization and cannot resolve. Only a
+    # visualstudio.com host, which carries the organization itself, may do that.
+    case "$host" in
+      *.visualstudio.com) ;;
+      *) [ "${path%%/*}" != _git ] || return 1 ;;
+    esac
+    FM_PR_PROVIDER=azure
+    FM_PR_URL=$raw
+    FM_PR_HOST=$host
+    FM_PR_PATH=$path
     FM_PR_NUMBER=${BASH_REMATCH[3]}
     return 0
   fi

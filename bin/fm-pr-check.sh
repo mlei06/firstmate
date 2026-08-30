@@ -3,8 +3,9 @@
 # exact pr_head=<sha> when available, then atomically arm a static merge poll.
 # The watcher check source is byte-for-byte bin/fm-pr-poll.sh; task and PR data
 # live only in a private sidecar and are never interpolated into shell source.
-# A GitHub pull request URL and a GitLab merge request URL are both accepted,
-# including a merge request on a self-hosted GitLab instance.
+# A GitHub pull request URL, a GitLab merge request URL and an Azure DevOps pull
+# request URL are all accepted, including one on a self-hosted GitLab instance
+# or Azure DevOps Server.
 # Usage: fm-pr-check.sh <task-id> <pr-url>
 set -eu
 
@@ -58,6 +59,21 @@ if [ "$PROVIDER" = gitlab ] && ! command -v glab >/dev/null 2>&1; then
   exit 1
 fi
 
+# Refuse to arm an Azure DevOps watch without the tooling that reads it, for the
+# same reason as the GitLab refusal above. The two conditions are reported
+# separately because the azure-devops extension can be absent while az itself is
+# present, and the operator fixes those two differently.
+if [ "$PROVIDER" = azure ]; then
+  if ! command -v az >/dev/null 2>&1; then
+    echo "error: watching an Azure DevOps pull request requires az on PATH" >&2
+    exit 1
+  fi
+  if ! az extension show --name azure-devops >/dev/null 2>&1; then
+    echo "error: watching an Azure DevOps pull request requires the azure-devops az extension" >&2
+    exit 1
+  fi
+fi
+
 "$FM_ROOT/bin/fm-guard.sh" || true
 
 # pr_head is recorded only when the forge's CLI can supply it. gh exposes the
@@ -73,6 +89,18 @@ WT=$(grep '^worktree=' "$META" | tail -1 | cut -d= -f2- || true)
 PR_HEAD=
 if [ "$PROVIDER" = github ] && [ -n "$WT" ] && [ -d "$WT" ] && command -v gh >/dev/null 2>&1; then
   if REMOTE_HEAD=$(cd "$WT" && gh pr view "$URL" --json headRefOid -q .headRefOid 2>/dev/null) \
+    && fm_pr_head_valid "$REMOTE_HEAD"; then
+    PR_HEAD=$REMOTE_HEAD
+  fi
+fi
+
+# Azure exposes the head commit as a selectable field and addresses the pull
+# request by organization alone, so no worktree is needed to read it. It stays
+# optional exactly as GitHub's is.
+if [ "$PROVIDER" = azure ] && command -v az >/dev/null 2>&1; then
+  AZ_ORG=$(fm_pr_azure_org_url "$HOST" "$PROJECT_PATH")
+  if REMOTE_HEAD=$(az repos pr show --id "$NUMBER" --org "$AZ_ORG" \
+    --query lastMergeSourceCommit.commitId -o tsv 2>/dev/null) \
     && fm_pr_head_valid "$REMOTE_HEAD"; then
     PR_HEAD=$REMOTE_HEAD
   fi
